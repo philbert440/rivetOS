@@ -265,8 +265,8 @@ that session's `ros_conversations` row (`updated_at`, `active`) and may
 queue tool-synthesis jobs. A bot whose pages disagree at a position writes
 nothing for that bot. Page conflicts exit 3 on a dry-run and on `--commit`.
 If the same run also has a malformed page or an unknown slug, exit 2 wins
-and both the failure line and the conflict or `skipped_changed` line are
-printed. Other bots in the same run still proceed.
+and both the failure line and the conflict line are printed. Other bots
+in the same run still proceed.
 Nothing folds into plain `-v4`. `reclean` refuses a `-backfill` session so
 it cannot be rewritten onto a live `-vN` suffix.
 
@@ -315,11 +315,19 @@ One capturer owns everything except fetching pages:
    folded into them).
 4. On an ok ingest, advance the per-agent watermark with
    `spool-state record`. Do not advance on a failed ingest.
+   Position and `of T` are hints. Resume identity is the last stored
+   content hash (optional `--content-hash` / `--hash-occurrence`).
+   A later `record` whose `--total` is lower than `lastSeenTotal` is
+   numbering drift (hidden slots disappeared) and is stored; it does
+   not fail. When the position hint sits at or past the current total,
+   `needs` re-lists from 0.
 5. Re-read a few positions behind the watermark each run. Overlap is
-   expected; the live session skips a row whose
-   content hash is already stored, so two fetch copies of the same
-   turns (even at a different assigned position) do not insert
-   duplicates.
+   expected; the live session skips a stored occurrence of the same
+   content digest, so two fetch copies of the same turns (even at a
+   different assigned position) do not insert duplicates. A second
+   copy of the same text is kept. After a numbering shift, dump from
+   position 0 (or let `needs` restart) and ingest into the **same**
+   session — do not rotate `--revision` to stay append-only.
 
 Secrets (`RIVETOS_PG_URL` and any other credentials) come from the
 environment or `~/.rivetos/.env`. This CLI never prints them.
@@ -339,8 +347,8 @@ node integrations/grok-bot/rivet-memory/capture/dist/cli.js needs \
 `needs` prints one line per hole, `needs: <slug> positions A-B`, and
 prints nothing for an agent that is up to date. The latest total is
 `--total slug=N` or `lastSeenTotal` already stored on a successful
-record. A later `record` whose `--total` is lower than `lastSeenTotal`
-exits 3 and does not rewrite the file.
+record. Position/`lastSeenTotal` are fetch hints; ingest resumes by
+content digest against the session, not by those numbers.
 
 Before ingest, `ingest-pages` rejects a page (stderr reason, file left
 unchanged) when:
@@ -385,32 +393,36 @@ position is a `CONFLICT` and writes nothing for that bot.
 Fidelity caveats: every backfill row is `metadata.ts_approx=true` because
 timestamps are carried forward from the last user `<timestamp>` tag (any UTC
 offset) until the next tag. Rows before the first parsable tag are skipped
-and counted. A tag on a dropped record (hidden system turn, empty user
-text) still carries forward onto later kept rows; rows are never stamped
-with the backfill run's wall clock. Source id is
+and counted. Tag positions come from the **current** page numbering, so a
+later read whose indices shifted still skips rows before the first tag
+on that read and inherits tags onto later kept rows. A tag on a dropped
+record (hidden system turn, empty user text) still carries forward.
+Rows are never stamped with the backfill run's wall clock. Source id is
 `readtranscript:<bot-slug>:<position>:<sub>` (`<sub>` is the per-position
 sub-index, `0` for the first message at that position). Position `0` is
-valid. A missing position is skipped and is not stored as `:0`. Session
-identity is the content hash, not the source id. Each written row stores
+valid. A missing position is skipped and is not stored as `:0`. ReadTranscript
+JSON lines have no stable message id, so session identity is the content
+digest plus occurrence count, not the source id. Each written row stores
 `metadata.content_hash`: SHA-256 of NUL-joined `role` + normalized
 content (`content`, or `tool_result` / `tool_name` fallback; assistant
-tool-use rows hash `role` + `tool_name` + canonical `tool_args` only) +
-ISO `created_at` when that field parses. Position is not hashed. A re-run
-that finds the same digest anywhere in the session skips
-(`skipped_duplicate_hash`) even when the page assigned a different
-position. A stored row with no digest is hashed from its stored fields at
+tool-use rows hash `role` + `tool_name` + canonical `tool_args` only).
+Position is not hashed. A re-run consumes one stored occurrence per
+incoming digest (`skipped_overlap` / `skipped_duplicate_hash`) even when
+the page assigned a different position. A second copy of the same text
+is kept. A stored row with no digest is hashed from its stored fields at
 compare time and is never rewritten. Same source id with a digest that
-matches none of the stored ones, and that is not already in the session,
-is not written (`skipped_changed`); one stderr line names the bot and the
-positions, and the process exits 3 (dry-run or `--commit`) unless the run
-also has a malformed page or an unknown slug, in which case exit 2 wins
-and both reasons are printed. Other rows for that bot are still eligible
-to be written.
+matches none of the remaining stored occurrences is **appended** (numbering
+drift occupying that index) — it is not `skipped_changed`. Other rows for
+that bot are still eligible to be written.
 The session tag is `grokbot-<bot-slug>-v4-backfill` — a
-sibling of `-v4`, never merged into it. `--revision r2` writes
-`grokbot-<bot-slug>-v4-backfill-r2` and stamps `metadata.backfill_revision`.
-Idempotence and content-hash dedupe are scoped to that revision tag, so rows
-already in plain `-v4-backfill` do not suppress an `-r2` insert. Hidden system / agent wakes and
+sibling of `-v4`, never merged into it. Going forward, each bot should
+keep appending to **one** session across runs. `--revision r2` writes
+`grokbot-<bot-slug>-v4-backfill-r2` and stamps `metadata.backfill_revision`;
+use that only to quarantine a past capture, then keep using the same
+token. Existing `-v4-backfill-rN` rows are not migrated, merged, or
+rewritten. Idempotence and content-hash dedupe are scoped to that
+revision tag, so rows already in plain `-v4-backfill` do not suppress an
+`-r2` insert. Hidden system / agent wakes and
 system reminders follow the existing v4 normalizer (wrapper strip + hidden
 classification); system rows are not ingested on this tag. Content is
 bounded by the existing 256 KiB cap. A truncated row's

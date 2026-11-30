@@ -9,9 +9,15 @@ import { dirname, join, resolve } from 'node:path'
 export const SPOOL_STATE_BASENAME = 'spool-state.json'
 
 export interface AgentWatermark {
+  /** Source-position hint. Not the resume key; numbering can drift. */
   lastIngestedPosition: number | null
   lastIngestAt: string | null
+  /** Header `of T` hint. Can fall when hidden slots disappear. */
   lastSeenTotal: number | null
+  /** Content digest of the last ingested kept row. Resume identity. */
+  lastContentHash: string | null
+  /** 0-based occurrence of `lastContentHash` in the stored session. */
+  lastHashOccurrence: number | null
 }
 
 export interface SpoolStateFile {
@@ -32,7 +38,13 @@ export class TotalDecreasedError extends Error {
 }
 
 export function emptyWatermark(): AgentWatermark {
-  return { lastIngestedPosition: null, lastIngestAt: null, lastSeenTotal: null }
+  return {
+    lastIngestedPosition: null,
+    lastIngestAt: null,
+    lastSeenTotal: null,
+    lastContentHash: null,
+    lastHashOccurrence: null,
+  }
 }
 
 export function resolveSpoolStatePath(
@@ -68,6 +80,8 @@ function normalizeState(raw: unknown): SpoolStateFile {
       lastIngestedPosition: asIntOrNull(value.lastIngestedPosition),
       lastIngestAt: typeof value.lastIngestAt === 'string' ? value.lastIngestAt : null,
       lastSeenTotal: asIntOrNull(value.lastSeenTotal),
+      lastContentHash: typeof value.lastContentHash === 'string' ? value.lastContentHash : null,
+      lastHashOccurrence: asIntOrNull(value.lastHashOccurrence),
     }
   }
   return { agents }
@@ -96,7 +110,13 @@ export function getAgentWatermark(state: SpoolStateFile, agentId: string): Agent
 export function recordOkIngest(
   state: SpoolStateFile,
   agentId: string,
-  opts: { position: number; total: number; at?: string },
+  opts: {
+    position: number
+    total: number
+    at?: string
+    contentHash?: string
+    hashOccurrence?: number
+  },
 ): SpoolStateFile {
   if (!Number.isInteger(opts.position) || opts.position < 0) {
     throw new Error('spool-state record: --position must be a non-negative integer')
@@ -104,12 +124,18 @@ export function recordOkIngest(
   if (!Number.isInteger(opts.total) || opts.total < 0) {
     throw new Error('spool-state record: --total must be a non-negative integer')
   }
-  const prev = getAgentWatermark(state, agentId)
-  if (prev.lastSeenTotal != null && opts.total < prev.lastSeenTotal) {
-    throw new TotalDecreasedError(agentId, prev.lastSeenTotal, opts.total)
+  if (
+    opts.hashOccurrence !== undefined &&
+    (!Number.isInteger(opts.hashOccurrence) || opts.hashOccurrence < 0)
+  ) {
+    throw new Error('spool-state record: --hash-occurrence must be a non-negative integer')
   }
+  const prev = getAgentWatermark(state, agentId)
+  // A lower TOTAL is numbering drift (hidden slots disappeared), not a
+  // refusal. Position/total stay as hints; identity is lastContentHash.
+  const shifted = prev.lastSeenTotal != null && opts.total < prev.lastSeenTotal
   const position =
-    prev.lastIngestedPosition == null
+    shifted || prev.lastIngestedPosition == null
       ? opts.position
       : Math.max(prev.lastIngestedPosition, opts.position)
   return {
@@ -119,6 +145,9 @@ export function recordOkIngest(
         lastIngestedPosition: position,
         lastIngestAt: opts.at ?? new Date().toISOString(),
         lastSeenTotal: opts.total,
+        lastContentHash: opts.contentHash ?? prev.lastContentHash,
+        lastHashOccurrence:
+          opts.hashOccurrence !== undefined ? opts.hashOccurrence : prev.lastHashOccurrence,
       },
     },
   }

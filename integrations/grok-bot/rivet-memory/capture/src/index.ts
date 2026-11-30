@@ -104,6 +104,8 @@ export {
   attachBackfillMeta,
   dropSystemMessages,
   filterOverlap,
+  remainingHashCounts,
+  assignUnoccupiedOrdinals,
   loadOverlapIndex,
   contentHashForRow,
   sessionEntryHash,

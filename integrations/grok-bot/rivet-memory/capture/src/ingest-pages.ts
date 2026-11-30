@@ -12,11 +12,16 @@
  * v4 normalizer, then system rows are dropped from this tag. Nothing is
  * folded into plain -v4.
  *
- * Session dedupe is content-hash based. Position (and the
- * `readtranscript:<slug>:<position>:<sub>` source id built from it) is
- * ordering metadata only: an entry whose hash is already in the session
- * is skipped even when the page assigned a different position. A
- * position mismatch is not CHANGED when that hash exists.
+ * Session identity is content-hash + occurrence, not page position.
+ * ReadTranscript JSON lines have no stable message id (role + parts only),
+ * and the header's A–B of T numbering moves when hidden/injected slots
+ * appear or disappear. `readtranscript:<slug>:<position>:<sub>` is
+ * ordering metadata only. An incoming row is skipped when a stored
+ * occurrence of the same content digest remains; a later copy of the
+ * same text is kept. A position/source_id collision with different
+ * content is not CHANGED — it is treated as a new occurrence and
+ * appended. Numeric watermarks (lastIngestedPosition, lastSeenTotal)
+ * are hints for the fetch loop, not the resume key.
  *
  * Hash suppression against live `-v4` is off unless overlap hours are a
  * positive number. The default, 0, does not read `-v4`: every parsed row
@@ -31,7 +36,7 @@
 import { createHash } from 'node:crypto'
 import { readdirSync, statSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import type { CaptureMessage } from '@rivetos/capture-core'
+import { eventIdFromContent, type CaptureMessage } from '@rivetos/capture-core'
 import pg from 'pg'
 import {
   discoverModels,
@@ -122,12 +127,16 @@ export interface OverlapIndex {
    */
   sourceIds: Map<string, string | readonly string[] | undefined>
   /**
-   * Session-wide content digests. An incoming row whose hash is in this
-   * set is skipped regardless of the position / source id assigned.
-   * Legacy stored rows with no `metadata.content_hash` contribute a
-   * digest computed from their stored fields at load time.
+   * Session-wide content digests (unique). Prefer `contentHashCounts`
+   * when present — a Set cannot represent two stored copies of one text.
    */
   contentHashes?: Set<string>
+  /**
+   * Per-hash occurrence counts in the target session, one per stored row.
+   * Identity matching consumes these so a second stored copy of the same
+   * text still allows a third incoming copy through.
+   */
+  contentHashCounts?: Map<string, number>
   /** -v4 rows inside the candidate-relative overlap window. */
   v4Hits: V4OverlapHit[]
 }
@@ -142,12 +151,16 @@ export interface IngestPagesCounts {
   skippedNoTimestamp: number
   skippedNoPosition: number
   skippedOverlap: number
-  /** Existing source id whose stored digest differs. Not written. */
+  /**
+   * Legacy counter: position/source_id digest mismatch. Identity matching
+   * no longer treats that as a change (numbering drift is append-only), so
+   * this stays 0. Kept so existing count lines stay stable.
+   */
   skippedChanged: number
   /**
-   * Incoming row whose content hash is already in the session at any
-   * position. Not written. Distinct from `skippedOverlap` (same source id)
-   * and `skippedChanged` (same source id, different digest, hash unknown).
+   * Incoming row whose content digest consumed a remaining stored
+   * occurrence at a different source id. Not written. Distinct from
+   * `skippedOverlap` (same source id, or legacy id with no digest).
    */
   skippedDuplicateHash: number
   new: number
@@ -556,6 +569,7 @@ export async function loadOverlapIndex(
   })
   const sourceIds = new Map<string, string | readonly string[] | undefined>()
   const contentHashes = new Set<string>()
+  const contentHashCounts = new Map<string, number>()
   const v4Hits: V4OverlapHit[] = []
   // overlap-hours 0 (the default) does not read -v4. A positive window is
   // bounded by the candidate span: nothing before the earliest tag minus
@@ -590,26 +604,38 @@ export async function loadOverlapIndex(
     let missingHash = false
     for (const ref of await store.sourceIds(idSession, ident.agent)) {
       rememberSourceId(sourceIds, ref.sourceId, ref.contentHash)
-      if (ref.contentHash) contentHashes.add(ref.contentHash)
-      else missingHash = true
+      if (ref.contentHash) {
+        contentHashes.add(ref.contentHash)
+        bumpHashCount(contentHashCounts, ref.contentHash)
+      } else missingHash = true
     }
     // Legacy rows store no digest. Compute it from the stored body at
     // compare time; never UPDATE those rows.
     if (missingHash) {
+      contentHashCounts.clear()
       for (const row of await store.rowsSince(idSession, ident.agent)) {
-        rememberRowHashes(contentHashes, row)
+        rememberRowHashes(contentHashes, contentHashCounts, row)
       }
     }
   } else {
     for (const row of await store.rowsSince(idSession, ident.agent)) {
       rememberSourceId(sourceIds, row.metadata?.source_id, row.metadata?.content_hash)
-      rememberRowHashes(contentHashes, row)
+      rememberRowHashes(contentHashes, contentHashCounts, row)
     }
   }
-  return { sourceIds, contentHashes, v4Hits }
+  return { sourceIds, contentHashes, contentHashCounts, v4Hits }
 }
 
-function rememberRowHashes(hashes: Set<string>, row: OverlapRow): void {
+function bumpHashCount(counts: Map<string, number>, hash: string): void {
+  if (!hash) return
+  counts.set(hash, (counts.get(hash) ?? 0) + 1)
+}
+
+function rememberRowHashes(
+  hashes: Set<string>,
+  counts: Map<string, number>,
+  row: OverlapRow,
+): void {
   const stored =
     typeof row.metadata?.content_hash === 'string' && row.metadata.content_hash
       ? row.metadata.content_hash
@@ -625,7 +651,9 @@ function rememberRowHashes(hashes: Set<string>, row: OverlapRow): void {
       createdAt: row.created_at,
     }),
   )
-  hashes.add(overlapKey(row))
+  const key = overlapKey(row)
+  hashes.add(key)
+  bumpHashCount(counts, key)
 }
 
 function rememberSourceId(
@@ -655,10 +683,10 @@ function rememberSourceId(
 }
 
 /**
- * Exact source id only. Used when the candidate hash is not already in
- * the session. No stored digest matches any content. A candidate that
- * equals any stored digest is a quiet skip. A candidate that equals none
- * of them is a visible change, not a hash suppression.
+ * Exact source id only. Used for legacy rows that have no digest, and
+ * to classify overlap vs duplicate-hash once an occurrence is consumed.
+ * A digest mismatch at the same source id is numbering drift, not a
+ * rewrite: the incoming row is a new occurrence and is kept.
  */
 function sourceIdDisposition(
   message: CaptureMessage,
@@ -673,22 +701,27 @@ function sourceIdDisposition(
   return stored.includes(hash) ? 'same' : 'changed'
 }
 
-function storedContentHashes(index: OverlapIndex): Set<string> {
-  const out = new Set<string>(index.contentHashes ?? [])
+/** Remaining stored occurrences of each content digest. */
+export function remainingHashCounts(index: OverlapIndex): Map<string, number> {
+  if (index.contentHashCounts && index.contentHashCounts.size > 0) {
+    return new Map(index.contentHashCounts)
+  }
+  const counts = new Map<string, number>()
   for (const stored of index.sourceIds.values()) {
-    if (typeof stored === 'string') {
-      if (stored) out.add(stored)
-      continue
-    }
-    if (!stored) continue
-    for (const digest of stored) {
-      if (digest) out.add(digest)
+    if (typeof stored === 'string' && stored) bumpHashCount(counts, stored)
+    else if (Array.isArray(stored)) {
+      for (const digest of stored) {
+        if (typeof digest === 'string' && digest) bumpHashCount(counts, digest)
+      }
     }
   }
-  return out
+  for (const hash of index.contentHashes ?? []) {
+    if (!counts.has(hash)) counts.set(hash, 1)
+  }
+  return counts
 }
 
-function hashAlreadyStored(message: CaptureMessage, hashes: Set<string>): boolean {
+function consumeStoredOccurrence(message: CaptureMessage, remaining: Map<string, number>): boolean {
   const row = {
     role: message.role,
     content: message.content,
@@ -696,13 +729,21 @@ function hashAlreadyStored(message: CaptureMessage, hashes: Set<string>): boolea
     toolArgs: message.tool_args,
     toolResult: message.tool_result,
   }
-  if (hashes.has(contentHashForRow(row))) return true
-  return hashes.has(sessionEntryHash({ ...row, createdAt: message.created_at }))
-}
-
-function messagePosition(message: CaptureMessage): number | undefined {
-  const position = message.metadata?.position
-  return typeof position === 'number' && Number.isFinite(position) ? position : undefined
+  const hashes = [
+    contentHashForRow(row),
+    sessionEntryHash({ ...row, createdAt: message.created_at }),
+  ]
+  const seen = new Set<string>()
+  for (const hash of hashes) {
+    if (seen.has(hash)) continue
+    seen.add(hash)
+    const n = remaining.get(hash) ?? 0
+    if (n > 0) {
+      remaining.set(hash, n - 1)
+      return true
+    }
+  }
+  return false
 }
 
 type UsedHit = V4OverlapHit & { used: boolean }
@@ -730,32 +771,29 @@ export function filterOverlap(
   skippedDuplicateHash: number
   changedPositions: number[]
 } {
-  const hashes = storedContentHashes(index)
+  const remaining = remainingHashCounts(index)
   const suppressed = new Array<boolean>(messages.length).fill(false)
   const changedPositions: number[] = []
   let skippedOverlap = 0
-  let skippedChanged = 0
+  const skippedChanged = 0
   let skippedDuplicateHash = 0
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i]
     const disposition = sourceIdDisposition(message, index.sourceIds)
-    if (hashAlreadyStored(message, hashes)) {
+    if (consumeStoredOccurrence(message, remaining)) {
       suppressed[i] = true
       if (disposition === 'same') skippedOverlap += 1
       else skippedDuplicateHash += 1
       continue
     }
-    if (disposition === 'none') continue
-    suppressed[i] = true
     if (disposition === 'same') {
+      // Legacy source id with no digest: treat as the same occurrence.
+      suppressed[i] = true
       skippedOverlap += 1
       continue
     }
-    skippedChanged += 1
-    const position = messagePosition(message)
-    if (position !== undefined && !changedPositions.includes(position)) {
-      changedPositions.push(position)
-    }
+    // 'changed' is a position-derived source_id whose stored digest does
+    // not match. The numbering shifted; this content is a new occurrence.
   }
 
   // Tentative hash+time matches keep multiplicity, but a hit is consumed
@@ -799,6 +837,60 @@ export function filterOverlap(
   }
   changedPositions.sort((a, b) => a - b)
   return { kept, skippedOverlap, skippedChanged, skippedDuplicateHash, changedPositions }
+}
+
+const BACKFILL_SOURCE_ORDINAL_RE = /^readtranscript:[^:]+:(\d+):(\d+)$/
+
+/** Position-derived ingest ordinal encoded in `readtranscript:<slug>:<pos>:<sub>`. */
+export function ordinalFromBackfillSourceId(sourceId: string): number | undefined {
+  const m = BACKFILL_SOURCE_ORDINAL_RE.exec(sourceId)
+  if (!m) return undefined
+  return Number(m[1]) * ORDINAL_STRIDE + Number(m[2])
+}
+
+/**
+ * Keep page ordinals when they are free. After a numbering shift the
+ * position-derived ordinal can collide with a stored row; mint the next
+ * free value so ingestGrokbotSession does not skip the append.
+ */
+export function assignUnoccupiedOrdinals(
+  messages: CaptureMessage[],
+  index: OverlapIndex,
+  sessionKey: string,
+): CaptureMessage[] {
+  const used = new Set<number>()
+  for (const sourceId of index.sourceIds.keys()) {
+    const ordinal = ordinalFromBackfillSourceId(sourceId)
+    if (ordinal !== undefined) used.add(ordinal)
+  }
+  let maxOrdinal = -1
+  for (const ordinal of used) {
+    if (ordinal > maxOrdinal) maxOrdinal = ordinal
+  }
+  const out: CaptureMessage[] = []
+  for (const message of messages) {
+    const current = message.metadata?.ordinal
+    if (typeof current === 'number' && Number.isFinite(current) && !used.has(current)) {
+      used.add(current)
+      if (current > maxOrdinal) maxOrdinal = current
+      out.push(message)
+      continue
+    }
+    const next = maxOrdinal + 1
+    maxOrdinal = next
+    used.add(next)
+    const metadata: Record<string, unknown> = { ...(message.metadata ?? {}), ordinal: next }
+    const event_id = eventIdFromContent({
+      sessionKey,
+      role: message.role,
+      content: message.content || message.tool_result || '',
+      toolName: message.tool_name,
+      toolArgs: message.tool_args,
+      occurrence: next,
+    })
+    out.push({ ...message, event_id, metadata })
+  }
+  return out
 }
 
 function blankCounts(
@@ -951,6 +1043,7 @@ export async function ingestPages(
       })
     }
     const overlap = filterOverlap(tagged.kept, index)
+    const kept = assignUnoccupiedOrdinals(overlap.kept, index, session)
     if (overlap.changedPositions.length > 0) {
       console.error(formatIngestPagesChanged(slug, overlap.changedPositions))
     }
@@ -966,18 +1059,18 @@ export async function ingestPages(
       skippedOverlap: overlap.skippedOverlap,
       skippedChanged: overlap.skippedChanged,
       skippedDuplicateHash: overlap.skippedDuplicateHash,
-      new: overlap.kept.length,
+      new: kept.length,
       conflicts,
       pagesFailed,
       unknownSlugs: 0,
       skippedGaps,
     }
-    if (commit && conflicts.length === 0 && overlap.kept.length > 0) {
+    if (commit && conflicts.length === 0 && kept.length > 0) {
       const write = opts?.deps?.commit
       if (!write) {
         throw new Error('ingest-pages --commit needs an ingest writer (RIVETOS_PG_URL)')
       }
-      const rows = toIngestRows(overlap.kept)
+      const rows = toIngestRows(kept)
       await write({
         sessionId: session,
         agent: ident.agent,

@@ -292,7 +292,12 @@ export function neededPositions(opts: {
   total: number
   extraGaps?: number[]
 }): number[] {
-  const from = opts.lastIngestedPosition == null ? 0 : opts.lastIngestedPosition + 1
+  // Position is a hint. After a numbering shift the stored high-water
+  // can sit at or past the current total; re-read from 0 then.
+  const from =
+    opts.lastIngestedPosition == null || opts.lastIngestedPosition >= opts.total
+      ? 0
+      : opts.lastIngestedPosition + 1
   const want = new Set<number>()
   for (let p = from; p < opts.total; p++) {
     if (!opts.covered.has(p)) want.add(p)

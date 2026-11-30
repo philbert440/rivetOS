@@ -157,6 +157,14 @@ describe('needs ranges', () => {
         total: 40,
       }),
     ).toEqual([])
+    const shifted = neededPositions({
+      covered: new Set(),
+      lastIngestedPosition: 39,
+      total: 34,
+    })
+    expect(shifted[0]).toBe(0)
+    expect(shifted[shifted.length - 1]).toBe(33)
+    expect(shifted).toHaveLength(34)
   })
 })
 
