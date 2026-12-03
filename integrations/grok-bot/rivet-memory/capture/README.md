@@ -414,6 +414,14 @@ compare time and is never rewritten. Same source id with a digest that
 matches none of the remaining stored occurrences is **appended** (numbering
 drift occupying that index) — it is not `skipped_changed`. Other rows for
 that bot are still eligible to be written.
+A stored long field that comes back truncated with
+`[... N chars omitted; call ReadTranscript(..., char_offset=O) to read more]`
+(`in=<id>, ` optional; `O` is the kept prefix length) matches the stored
+full row when the stored identity text starts with that prefix and its
+length is `O+N`. That consumes the stored occurrence; it is not a new
+insert and not `skipped_changed`. A truncated row with no matching stored
+full version is still inserted (ingest-pages does not follow `char_offset`)
+and is stamped `metadata.read_truncated`.
 The session tag is `grokbot-<bot-slug>-v4-backfill` — a
 sibling of `-v4`, never merged into it. Going forward, each bot should
 keep appending to **one** session across runs. `--revision r2` writes

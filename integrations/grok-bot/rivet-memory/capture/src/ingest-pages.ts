@@ -23,6 +23,14 @@
  * appended. Numeric watermarks (lastIngestedPosition, lastSeenTotal)
  * are hints for the fetch loop, not the resume key.
  *
+ * ReadTranscript may truncate a long field with
+ * `[... N chars omitted; call ReadTranscript(... char_offset=O ...) to read more]`.
+ * A truncated incoming row matches a stored row when the stored identity
+ * text's first O characters equal the kept prefix and stored length is
+ * O+N. That consumes the stored occurrence (not skipped_changed). A
+ * truncated row with no matching stored full version is still inserted
+ * and stamped `read_truncated` — ingest-pages does not follow char_offset.
+ *
  * Hash suppression against live `-v4` is off unless overlap hours are a
  * positive number. The default, 0, does not read `-v4`: every parsed row
  * that is not already in `-vN-backfill` by content hash (or exact
@@ -137,8 +145,20 @@ export interface OverlapIndex {
    * text still allows a third incoming copy through.
    */
   contentHashCounts?: Map<string, number>
+  /**
+   * Stored identity texts for truncation matching. Loaded only when an
+   * incoming page contains a ReadTranscript omit marker.
+   */
+  storedBodies?: StoredIdentityBody[]
   /** -v4 rows inside the candidate-relative overlap window. */
   v4Hits: V4OverlapHit[]
+}
+
+/** One stored row's hashed identity text, for omit-marker matching. */
+export interface StoredIdentityBody {
+  hash: string
+  text: string
+  role: string
 }
 
 export interface IngestPagesCounts {
@@ -315,6 +335,57 @@ function canonicalJsonValue(value: unknown): string | undefined {
 
 function sha256(material: string): string {
   return createHash('sha256').update(material, 'utf8').digest('hex')
+}
+
+/**
+ * Trailing ReadTranscript omit marker. `in=<id>, ` is optional.
+ * `O` is `char_offset`; it must equal the kept prefix length.
+ */
+export const READTRANSCRIPT_OMIT_RE =
+  /\[\.\.\.\s*(\d+)\s*chars omitted;\s*call ReadTranscript\((?:in=[^,]*,\s*)?position=\d+,\s*char_offset=(\d+)\) to read more\]\s*$/
+
+export interface TranscriptOmit {
+  prefix: string
+  omitted: number
+  charOffset: number
+}
+
+/** Parse a trailing omit marker. Rejects O=0 and prefix-length mismatches. */
+export function parseReadTranscriptOmit(text: string): TranscriptOmit | undefined {
+  const m = READTRANSCRIPT_OMIT_RE.exec(text)
+  if (!m) return undefined
+  const omitted = Number(m[1])
+  const charOffset = Number(m[2])
+  if (!Number.isInteger(omitted) || omitted < 0) return undefined
+  if (!Number.isInteger(charOffset) || charOffset < 1) return undefined
+  const prefix = text.slice(0, m.index)
+  if (prefix.length !== charOffset) return undefined
+  return { prefix, omitted, charOffset }
+}
+
+function identityText(row: {
+  role: string
+  content: string
+  toolName?: string | null
+  toolResult?: string | null
+}): string {
+  if (row.role === 'assistant' && (row.toolName ?? '')) return ''
+  return row.content || row.toolResult || row.toolName || ''
+}
+
+export function storedBodiesFromRows(rows: OverlapRow[]): StoredIdentityBody[] {
+  const out: StoredIdentityBody[] = []
+  for (const row of rows) {
+    const text = identityText({
+      role: row.role,
+      content: row.content,
+      toolName: row.tool_name,
+      toolResult: row.tool_result,
+    })
+    if (!text) continue
+    out.push({ hash: overlapKey(row), text, role: row.role })
+  }
+  return out
 }
 
 function toolArgsField(toolArgs: unknown): string {
@@ -517,6 +588,19 @@ export function attachBackfillMeta(
       ts_approx: true,
     }
     if (revision) metadata.backfill_revision = revision
+    const omit = parseReadTranscriptOmit(
+      identityText({
+        role: message.role,
+        content: message.content,
+        toolName: message.tool_name,
+        toolResult: message.tool_result,
+      }),
+    )
+    if (omit) {
+      metadata.read_truncated = true
+      metadata.omitted_chars = omit.omitted
+      metadata.char_offset = omit.charOffset
+    }
     kept.push({ ...message, metadata })
   }
   return { kept, skippedNoPosition }
@@ -746,6 +830,37 @@ function consumeStoredOccurrence(message: CaptureMessage, remaining: Map<string,
   return false
 }
 
+type MutableBody = StoredIdentityBody & { used: boolean }
+
+function consumeTruncatedOccurrence(
+  message: CaptureMessage,
+  remaining: Map<string, number>,
+  bodies: MutableBody[],
+): boolean {
+  const omit = parseReadTranscriptOmit(
+    identityText({
+      role: message.role,
+      content: message.content,
+      toolName: message.tool_name,
+      toolResult: message.tool_result,
+    }),
+  )
+  if (!omit) return false
+  const wantLen = omit.charOffset + omit.omitted
+  for (const body of bodies) {
+    if (body.used) continue
+    if (body.role !== message.role) continue
+    if (body.text.length !== wantLen) continue
+    if (body.text.slice(0, omit.charOffset) !== omit.prefix) continue
+    const n = remaining.get(body.hash) ?? 0
+    if (n <= 0 && remaining.size > 0) continue
+    if (n > 0) remaining.set(body.hash, n - 1)
+    body.used = true
+    return true
+  }
+  return false
+}
+
 type UsedHit = V4OverlapHit & { used: boolean }
 
 function matchingHitIndex(hits: UsedHit[], message: CaptureMessage, reserved: Set<number>): number {
@@ -772,6 +887,10 @@ export function filterOverlap(
   changedPositions: number[]
 } {
   const remaining = remainingHashCounts(index)
+  const bodies: MutableBody[] = (index.storedBodies ?? []).map((body) => ({
+    ...body,
+    used: false,
+  }))
   const suppressed = new Array<boolean>(messages.length).fill(false)
   const changedPositions: number[] = []
   let skippedOverlap = 0
@@ -781,6 +900,12 @@ export function filterOverlap(
     const message = messages[i]
     const disposition = sourceIdDisposition(message, index.sourceIds)
     if (consumeStoredOccurrence(message, remaining)) {
+      suppressed[i] = true
+      if (disposition === 'same') skippedOverlap += 1
+      else skippedDuplicateHash += 1
+      continue
+    }
+    if (consumeTruncatedOccurrence(message, remaining, bodies)) {
       suppressed[i] = true
       if (disposition === 'same') skippedOverlap += 1
       else skippedDuplicateHash += 1
@@ -1041,6 +1166,22 @@ export async function ingestPages(
         live,
         candidateCreatedAt: tagged.kept.map((message) => message.created_at),
       })
+      if (
+        tagged.kept.some((message) =>
+          parseReadTranscriptOmit(
+            identityText({
+              role: message.role,
+              content: message.content,
+              toolName: message.tool_name,
+              toolResult: message.tool_result,
+            }),
+          ),
+        )
+      ) {
+        index.storedBodies = storedBodiesFromRows(
+          await opts.deps.overlap.rowsSince(session, ident.agent),
+        )
+      }
     }
     const overlap = filterOverlap(tagged.kept, index)
     const kept = assignUnoccupiedOrdinals(overlap.kept, index, session)

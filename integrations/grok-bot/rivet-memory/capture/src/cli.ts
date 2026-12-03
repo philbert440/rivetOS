@@ -152,7 +152,12 @@ const HELP = `Usage: grokbot-rivet-memory-capture <command> [opts]
       content), counting occurrences so the same text twice stays twice.
       source_id (readtranscript:<slug>:<position>:<sub>) is ordering
       metadata. Numbering drift that lands new content on an old
-      source_id appends; it is not skipped_changed. A bot whose pages
+      source_id appends; it is not skipped_changed. A stored long
+      field re-read with a ReadTranscript omit marker (prefix of
+      length O, N chars omitted) matches the stored full text when
+      stored length is O+N and the prefixes equal; that is overlap,
+      not a new insert. Truncated text with no stored full match is
+      still inserted and stamped read_truncated. A bot whose pages
       conflict writes nothing; other bots still proceed.
       Page conflicts exit 3 on a dry-run and on --commit.
       Unknown slugs and malformed pages are counted and exit 2. When a

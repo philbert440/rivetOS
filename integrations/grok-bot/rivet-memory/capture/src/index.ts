@@ -109,6 +109,8 @@ export {
   loadOverlapIndex,
   contentHashForRow,
   sessionEntryHash,
+  parseReadTranscriptOmit,
+  storedBodiesFromRows,
   normalizeHashTimestamp,
   backfillSourceId,
   backfillSession,
