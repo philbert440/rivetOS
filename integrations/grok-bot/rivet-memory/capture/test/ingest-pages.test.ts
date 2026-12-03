@@ -29,6 +29,7 @@ import {
   NEWEST_CREATED_SQL,
   OVERLAP_TIME_TOLERANCE_MS,
   parsePageFileName,
+  parseReadTranscriptOmit,
   ROWS_SINCE_SQL,
   type OverlapIndex,
   type OverlapRow,
@@ -169,6 +170,47 @@ describe('ingest-pages helpers', () => {
     expect(stamped.kept.some((m) => m.content === 'too early')).toBe(false)
   })
 
+  it('still skips rows before the first tagged user after numbering shifts', () => {
+    const tagged = userTurn(
+      '<timestamp>Saturday, Oct 3, 2026, 12:00 AM (UTC-4)</timestamp>\n<user_query>\nhello\n</user_query>',
+    )
+    const unshifted = normalizeRecords(
+      [assistantTurn('too early'), tagged, assistantTurn('after')],
+      {
+        sessionKey: 'grokbot-alpha-v4-backfill',
+        agent: 'grokbot-alpha',
+        agentId: ALPHA_ID,
+        format: 'page',
+        positions: [0, 1, 2],
+      },
+    )
+    const first = applyBackfillTimestamps(unshifted.messages, new Map([[1, WHEN]]))
+    expect(first.kept.some((m) => m.content === 'too early')).toBe(false)
+    expect(first.kept.map((m) => m.content)).toEqual(['hello', 'after'])
+
+    const shifted = normalizeRecords(
+      [
+        userTurn('[SAND_HIDDEN_PROMPT]\n[first run]\nwelcome'),
+        userTurn('[SAND_HIDDEN_PROMPT]\n[first run]\nagain'),
+        assistantTurn('too early'),
+        tagged,
+        assistantTurn('after'),
+      ],
+      {
+        sessionKey: 'grokbot-alpha-v4-backfill',
+        agent: 'grokbot-alpha',
+        agentId: ALPHA_ID,
+        format: 'page',
+        positions: [0, 1, 2, 3, 4],
+      },
+    )
+    const withoutSystem = dropSystemMessages(shifted.messages)
+    const second = applyBackfillTimestamps(withoutSystem.kept, new Map([[3, WHEN]]))
+    expect(second.kept.some((m) => m.content === 'too early')).toBe(false)
+    expect(second.kept.map((m) => m.content)).toEqual(['hello', 'after'])
+    expect(second.kept[0]?.created_at).toBe(WHEN)
+  })
+
   it('drops hidden system / agent-wake rows the normalizer classified as system', () => {
     const records = [
       userTurn('[SAND_HIDDEN_PROMPT]\n[first run]\nwelcome'),
@@ -257,6 +299,25 @@ describe('ingest-pages helpers', () => {
     expect(samePos.kept).toHaveLength(0)
     expect(samePos.skippedOverlap).toBe(1)
     expect(samePos.skippedDuplicateHash).toBe(0)
+  })
+
+  it('keeps a second copy of the same text when the session only stored one', () => {
+    const hi = hashOf('assistant', 'hi')
+    const overlap = filterOverlap(
+      [
+        msg('assistant', 'hi', 'readtranscript:alpha:1:0', { position: 1 }),
+        msg('assistant', 'hi', 'readtranscript:alpha:2:0', { position: 2 }),
+      ],
+      {
+        sourceIds: new Map([['readtranscript:alpha:1:0', hi]]),
+        contentHashes: new Set([hi]),
+        v4Hits: [],
+      },
+    )
+    expect(overlap.kept.map((m) => m.metadata?.source_id)).toEqual(['readtranscript:alpha:2:0'])
+    expect(overlap.skippedOverlap).toBe(1)
+    expect(overlap.skippedDuplicateHash).toBe(0)
+    expect(overlap.skippedChanged).toBe(0)
   })
 
   it('suppresses at most k copies inside a confirmed overlap run', () => {
@@ -488,6 +549,316 @@ describe('ingest-pages content-hash dedupe', () => {
     expect(written).toEqual(['fresh'])
     expect(result.bots[0]?.new).toBe(1)
     expect(result.bots[0]?.skippedChanged).toBe(0)
+  })
+})
+
+describe('ingest-pages numbering drift across two runs', () => {
+  const stamp = (text: string) =>
+    `<timestamp>Saturday, Oct 3, 2026, 3:00 AM (UTC+0)</timestamp>\n<user_query>\n${text}\n</user_query>`
+  const hidden = (label: string) =>
+    userTurn(`[SAND_HIDDEN_PROMPT]\n[first run]\n${label}`)
+
+  function accumulatingBackfill() {
+    const rows: OverlapRow[] = []
+    const session = 'grokbot-alpha-v4-backfill'
+    const store: OverlapStore = {
+      newestCreatedAt: async () => undefined,
+      rowsSince: async (sessionKey) => (sessionKey === session ? [...rows] : []),
+      sourceIds: async (sessionKey) => {
+        if (sessionKey !== session) return []
+        const ids: Array<{ sourceId: string; contentHash?: string }> = []
+        for (const row of rows) {
+          const sourceId = typeof row.metadata?.source_id === 'string' ? row.metadata.source_id : ''
+          if (!sourceId) continue
+          const contentHash =
+            typeof row.metadata?.content_hash === 'string' ? row.metadata.content_hash : undefined
+          ids.push(contentHash ? { sourceId, contentHash } : { sourceId })
+        }
+        return ids
+      },
+    }
+    const commit = async (input: GrokbotIngestInput) => {
+      expect(input.sessionId).toBe(session)
+      for (const row of input.messages) {
+        rows.push({
+          role: row.role,
+          content: row.content,
+          created_at: row.createdAt,
+          metadata: row.metadata ?? null,
+        })
+      }
+      return commitResult(input)
+    }
+    return { rows, store, commit, session }
+  }
+
+  async function runTwice(run1: unknown[], run2: unknown[], expectedNew: string[]) {
+    const firstDir = mkdtempSync(join(tmpdir(), 'gb-pages-shift-a-'))
+    const secondDir = mkdtempSync(join(tmpdir(), 'gb-pages-shift-b-'))
+    pageFile(firstDir, 'alpha', run1.length, 0, run1)
+    pageFile(secondDir, 'alpha', run2.length, 0, run2)
+    const { rows, store, commit, session } = accumulatingBackfill()
+    const first = await ingestPages(firstDir, { commit: true, deps: { overlap: store, commit } })
+    expect(first.bots[0]?.session).toBe(session)
+    expect(first.bots[0]?.skippedChanged).toBe(0)
+    expect(first.bots[0]?.conflicts).toEqual([])
+    expect(first.wrote).toBe(true)
+    const afterFirst = rows.map((row) => row.content)
+    expect(afterFirst.filter((text) => text === 'ping')).toHaveLength(2)
+
+    const second = await ingestPages(secondDir, { commit: true, deps: { overlap: store, commit } })
+    expect(second.bots[0]?.session).toBe(session)
+    expect(second.bots[0]?.skippedChanged).toBe(0)
+    expect(second.bots[0]?.conflicts).toEqual([])
+    expect(second.bots[0]?.new).toBe(expectedNew.length)
+    expect(rows.map((row) => row.content)).toEqual([...afterFirst, ...expectedNew])
+    expect(rows.filter((row) => row.content === 'ping')).toHaveLength(2)
+    const ordinals = rows.map((row) => row.metadata?.ordinal)
+    expect(new Set(ordinals).size).toBe(ordinals.length)
+    return { first, second, rows, afterFirst }
+  }
+
+  it('appends only new rows after a uniform position shift, including a duplicate-text turn', async () => {
+    const body = [
+      userTurn(stamp('ping')),
+      assistantTurn('pong'),
+      userTurn(stamp('ping')),
+      assistantTurn('extra'),
+    ]
+    const run1 = [
+      hidden('slot-a'),
+      hidden('slot-b'),
+      assistantTurn('too early'),
+      ...body,
+    ]
+    const run2 = [
+      assistantTurn('too early'),
+      ...body,
+      userTurn(stamp('fresh')),
+      assistantTurn('reply'),
+    ]
+    const { second, rows } = await runTwice(run1, run2, ['fresh', 'reply'])
+    expect(second.wrote).toBe(true)
+    expect(rows.some((row) => String(row.content).includes('too early'))).toBe(false)
+    expect(rows.some((row) => String(row.content).includes('slot-a'))).toBe(false)
+  })
+
+  it('appends only new rows after a progressive hidden-slot inject, including a duplicate-text turn', async () => {
+    const run1 = [
+      userTurn(stamp('one')),
+      assistantTurn('first'),
+      userTurn(stamp('two')),
+      assistantTurn('second'),
+      userTurn(stamp('ping')),
+      assistantTurn('pong'),
+      userTurn(stamp('ping')),
+      assistantTurn('third'),
+    ]
+    const run2 = [
+      userTurn(stamp('one')),
+      assistantTurn('first'),
+      hidden('injected-mid'),
+      userTurn(stamp('two')),
+      assistantTurn('second'),
+      userTurn(stamp('ping')),
+      assistantTurn('pong'),
+      userTurn(stamp('ping')),
+      assistantTurn('third'),
+      userTurn(stamp('four')),
+      assistantTurn('fourth'),
+    ]
+    const { second, afterFirst } = await runTwice(run1, run2, ['four', 'fourth'])
+    expect(second.wrote).toBe(true)
+    expect(afterFirst).toEqual(['one', 'first', 'two', 'second', 'ping', 'pong', 'ping', 'third'])
+  })
+})
+
+describe('ingest-pages ReadTranscript omit marker', () => {
+  const prefix = 'abcdefghij'
+  const omitted = 'KLMNOPQRST'
+  const full = `${prefix}${omitted}`
+  const markerWithIn =
+    '[... 10 chars omitted; call ReadTranscript(in=syn-1, position=4, char_offset=10) to read more]'
+  const markerBare =
+    '[... 10 chars omitted; call ReadTranscript(position=4, char_offset=10) to read more]'
+  const truncatedWithIn = `${prefix}${markerWithIn}`
+  const truncatedBare = `${prefix}${markerBare}`
+  const fullHash = () => hashOf('assistant', full)
+
+  function storedIndex(sourceId = 'readtranscript:alpha:2:0'): OverlapIndex {
+    const hash = fullHash()
+    return {
+      sourceIds: new Map([[sourceId, hash]]),
+      contentHashes: new Set([hash]),
+      storedBodies: [{ hash, text: full, role: 'assistant' }],
+      v4Hits: [],
+    }
+  }
+
+  it('parses both omit-marker variants and rejects a prefix/offset mismatch', () => {
+    expect(parseReadTranscriptOmit(truncatedWithIn)).toEqual({
+      prefix,
+      omitted: 10,
+      charOffset: 10,
+    })
+    expect(parseReadTranscriptOmit(truncatedBare)).toEqual({
+      prefix,
+      omitted: 10,
+      charOffset: 10,
+    })
+    expect(parseReadTranscriptOmit(full)).toBeUndefined()
+    expect(
+      parseReadTranscriptOmit(
+        `abc[... 10 chars omitted; call ReadTranscript(position=4, char_offset=10) to read more]`,
+      ),
+    ).toBeUndefined()
+  })
+
+  it.each([
+    ['with in=', truncatedWithIn],
+    ['without in=', truncatedBare],
+  ] as const)('dedupes a stored full row re-read truncated %s', (_label, truncated) => {
+    const samePos = filterOverlap(
+      [msg('assistant', truncated, 'readtranscript:alpha:2:0', { position: 2 })],
+      storedIndex(),
+    )
+    expect(samePos.kept).toHaveLength(0)
+    expect(samePos.skippedChanged).toBe(0)
+    expect(samePos.skippedOverlap + samePos.skippedDuplicateHash).toBe(1)
+    const shifted = filterOverlap(
+      [msg('assistant', truncated, 'readtranscript:alpha:7:0', { position: 7 })],
+      storedIndex(),
+    )
+    expect(shifted.kept).toHaveLength(0)
+    expect(shifted.skippedChanged).toBe(0)
+    expect(shifted.skippedDuplicateHash).toBe(1)
+  })
+
+  it('does not match when stored length is not prefix plus omitted', () => {
+    const hash = fullHash()
+    const overlap = filterOverlap(
+      [msg('assistant', truncatedBare, 'readtranscript:alpha:7:0', { position: 7 })],
+      {
+        sourceIds: new Map([['readtranscript:alpha:2:0', hash]]),
+        contentHashes: new Set([hash]),
+        storedBodies: [{ hash, text: `${full}X`, role: 'assistant' }],
+        v4Hits: [],
+      },
+    )
+    expect(overlap.kept).toHaveLength(1)
+    expect(overlap.skippedChanged).toBe(0)
+    expect(overlap.skippedDuplicateHash).toBe(0)
+  })
+
+  it('keeps an unmatched truncated row and stamps read_truncated', () => {
+    const overlap = filterOverlap(
+      [msg('assistant', truncatedBare, 'readtranscript:alpha:2:0', { position: 2 })],
+      { sourceIds: new Map(), contentHashes: new Set(), v4Hits: [] },
+    )
+    expect(overlap.kept).toHaveLength(1)
+    expect(overlap.skippedChanged).toBe(0)
+    const tagged = attachBackfillMeta(overlap.kept, 'alpha')
+    expect(tagged.kept[0]?.metadata?.read_truncated).toBe(true)
+    expect(tagged.kept[0]?.metadata?.omitted_chars).toBe(10)
+    expect(tagged.kept[0]?.metadata?.char_offset).toBe(10)
+    expect(tagged.kept[0]?.content).toBe(truncatedBare)
+  })
+
+  it.each([
+    ['with in=', truncatedWithIn],
+    ['without in=', truncatedBare],
+  ] as const)(
+    'ingestPages skips a stored full row re-read truncated %s',
+    async (_label, truncated) => {
+      const stamp = (text: string) =>
+        `<timestamp>Saturday, Oct 3, 2026, 3:00 AM (UTC+0)</timestamp>\n<user_query>\n${text}\n</user_query>`
+      const dir = mkdtempSync(join(tmpdir(), 'gb-pages-omit-'))
+      pageFile(dir, 'alpha', 3, 1, [userTurn(stamp('hello')), assistantTurn(truncated)])
+      const hash = fullHash()
+      const userHash = hashOf('user', 'hello')
+      const written: string[] = []
+      let scannedBackfill = 0
+      const result = await ingestPages(dir, {
+        commit: true,
+        deps: {
+          overlap: {
+            newestCreatedAt: async () => undefined,
+            rowsSince: async (sessionKey) => {
+              if (sessionKey === 'grokbot-alpha-v4-backfill') scannedBackfill += 1
+              return sessionKey === 'grokbot-alpha-v4-backfill'
+                ? [
+                    {
+                      role: 'user',
+                      content: 'hello',
+                      metadata: {
+                        source_id: 'readtranscript:alpha:1:0',
+                        content_hash: userHash,
+                      },
+                    },
+                    {
+                      role: 'assistant',
+                      content: full,
+                      metadata: {
+                        source_id: 'readtranscript:alpha:2:0',
+                        content_hash: hash,
+                      },
+                    },
+                  ]
+                : []
+            },
+            sourceIds: async (sessionKey) =>
+              sessionKey === 'grokbot-alpha-v4-backfill'
+                ? [
+                    { sourceId: 'readtranscript:alpha:1:0', contentHash: userHash },
+                    { sourceId: 'readtranscript:alpha:2:0', contentHash: hash },
+                  ]
+                : [],
+          },
+          commit: async (input) => {
+            written.push(...input.messages.map((row) => String(row.content)))
+            return commitResult(input)
+          },
+        },
+      })
+      expect(scannedBackfill).toBeGreaterThan(0)
+      expect(written).toEqual([])
+      expect(result.bots[0]?.new).toBe(0)
+      expect(result.bots[0]?.skippedChanged).toBe(0)
+      expect(
+        (result.bots[0]?.skippedDuplicateHash ?? 0) + (result.bots[0]?.skippedOverlap ?? 0),
+      ).toBeGreaterThan(0)
+    },
+  )
+
+  it('inserts unmatched truncated text flagged read_truncated rather than as complete', async () => {
+    const stamp = (text: string) =>
+      `<timestamp>Saturday, Oct 3, 2026, 3:00 AM (UTC+0)</timestamp>\n<user_query>\n${text}\n</user_query>`
+    const dir = mkdtempSync(join(tmpdir(), 'gb-pages-omit-new-'))
+    pageFile(dir, 'alpha', 3, 1, [userTurn(stamp('hello')), assistantTurn(truncatedBare)])
+    const written: Array<{ content: string; meta?: Record<string, unknown> }> = []
+    const result = await ingestPages(dir, {
+      commit: true,
+      deps: {
+        overlap: {
+          newestCreatedAt: async () => undefined,
+          rowsSince: async () => [],
+          sourceIds: async () => [],
+        },
+        commit: async (input) => {
+          written.push(
+            ...input.messages.map((row) => ({
+              content: String(row.content),
+              meta: row.metadata,
+            })),
+          )
+          return commitResult(input)
+        },
+      },
+    })
+    expect(result.bots[0]?.skippedChanged).toBe(0)
+    const assistant = written.find((row) => row.content === truncatedBare)
+    expect(assistant?.meta?.read_truncated).toBe(true)
+    expect(assistant?.meta?.omitted_chars).toBe(10)
   })
 })
 
@@ -1422,13 +1793,17 @@ describe('ingest-pages review regressions', () => {
       ],
       { sourceIds: new Map([['readtranscript:alpha:5:0', same]]), v4Hits: [] },
     )
-    expect(drifted.skippedChanged).toBe(1)
-    expect(drifted.changedPositions).toEqual([5])
+    expect(drifted.skippedChanged).toBe(0)
+    expect(drifted.changedPositions).toEqual([])
     expect(drifted.skippedOverlap).toBe(0)
-    expect(drifted.kept.map((m) => m.metadata?.source_id)).toEqual(['readtranscript:alpha:6:0'])
+    expect(drifted.kept.map((m) => m.metadata?.source_id)).toEqual([
+      'readtranscript:alpha:5:0',
+      'readtranscript:alpha:6:0',
+    ])
+    expect(drifted.kept.map((m) => m.content)).toEqual(['rewritten', 'fresh'])
   })
 
-  it('exits 3 when a stored source id digest differs and still writes the other rows', async () => {
+  it('appends when a stored source id digest differs instead of treating it as CHANGED', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gb-pages-drift-'))
     pageFile(dir, 'alpha', 4, 3, [
       userTurn(
@@ -1459,12 +1834,12 @@ describe('ingest-pages review regressions', () => {
           },
         }),
       })
-      expect(code).toBe(3)
+      expect(code).toBe(0)
     } finally {
       console.error = err
     }
-    expect(written).toEqual(['readtranscript:alpha:4:0'])
-    expect(errs.join('\n')).toContain('CHANGED slug=alpha positions 3')
+    expect(written).toEqual(['readtranscript:alpha:3:0', 'readtranscript:alpha:4:0'])
+    expect(errs.join('\n')).not.toContain('CHANGED')
     const dryErrs: string[] = []
     console.error = (...a: unknown[]) => {
       dryErrs.push(a.map(String).join(' '))
@@ -1481,11 +1856,11 @@ describe('ingest-pages review regressions', () => {
           },
         }),
       })
-      expect(dry).toBe(3)
+      expect(dry).toBe(0)
     } finally {
       console.error = err
     }
-    expect(dryErrs.join('\n')).toContain('CHANGED slug=alpha positions 3')
+    expect(dryErrs.join('\n')).not.toContain('CHANGED')
   })
 
   it('treats a missing or empty overlap-hours flag or env as 0, not 48', async () => {
@@ -1635,9 +2010,9 @@ describe('ingest-pages review regressions', () => {
       [msg('assistant', 'rewritten', 'readtranscript:alpha:5:0', { position: 5, created_at: WHEN })],
       forward,
     )
-    expect(matchNone.skippedChanged).toBe(1)
-    expect(matchNone.changedPositions).toEqual([5])
-    expect(matchNone.kept).toHaveLength(0)
+    expect(matchNone.skippedChanged).toBe(0)
+    expect(matchNone.changedPositions).toEqual([])
+    expect(matchNone.kept.map((m) => m.content)).toEqual(['rewritten'])
 
     // A missing digest does not wildcard-match once any concrete digest exists.
     const mixed = await loadOverlapIndex(
@@ -1657,8 +2032,8 @@ describe('ingest-pages review regressions', () => {
       [msg('assistant', 'rewritten', 'readtranscript:alpha:7:0', { position: 7, created_at: WHEN })],
       mixed,
     )
-    expect(mixedMiss.skippedChanged).toBe(1)
-    expect(mixedMiss.kept).toHaveLength(0)
+    expect(mixedMiss.skippedChanged).toBe(0)
+    expect(mixedMiss.kept.map((m) => m.content)).toEqual(['rewritten'])
   })
 
   it('exits 2 when a parse or roster failure shares a run with drift or conflicts', async () => {
@@ -1704,7 +2079,7 @@ describe('ingest-pages review regressions', () => {
     }
     const text = errs.join('\n')
     expect(text).toContain('SKIP malformed page alpha-9.txt')
-    expect(text).toContain('CHANGED slug=alpha positions 3')
+    expect(text).not.toContain('CHANGED slug=alpha')
     expect(text).toContain('CONFLICT slug=beta')
     expect(text).toContain('SKIP unknown slug: no-such-bot')
   })

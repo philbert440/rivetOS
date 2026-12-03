@@ -8,7 +8,6 @@ import {
   readSpoolState,
   recordOkIngest,
   resolveSpoolStatePath,
-  TotalDecreasedError,
   writeSpoolState,
 } from '../src/spool-state.js'
 import { ALPHA_ID } from './ids.js'
@@ -34,32 +33,40 @@ describe('spool-state path and watermark', () => {
     expect(resolveSpoolStatePath()).toBe('/tmp/capture-dir/spool-state.json')
   })
 
-  it('advances the watermark only after recordOkIngest and flags a lower total', () => {
+  it('advances the watermark after recordOkIngest and treats a lower total as drift', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gb-spool-'))
     const path = join(dir, 'spool-state.json')
     const first = recordOkIngest({ agents: {} }, ALPHA_ID, {
       position: 12,
       total: 40,
       at: '2026-10-06T16:00:00.000Z',
+      contentHash: 'abc',
+      hashOccurrence: 0,
     })
     writeSpoolState(path, first)
     expect(getAgentWatermark(readSpoolState(path), ALPHA_ID)).toEqual({
       lastIngestedPosition: 12,
       lastIngestAt: '2026-10-06T16:00:00.000Z',
       lastSeenTotal: 40,
+      lastContentHash: 'abc',
+      lastHashOccurrence: 0,
     })
-    const before = readFileSync(path, 'utf8')
-    expect(() => recordOkIngest(readSpoolState(path), ALPHA_ID, { position: 13, total: 12 })).toThrow(
-      TotalDecreasedError,
-    )
-    expect(readFileSync(path, 'utf8')).toBe(before)
-    const again = recordOkIngest(readSpoolState(path), ALPHA_ID, {
+    const shifted = recordOkIngest(readSpoolState(path), ALPHA_ID, {
+      position: 10,
+      total: 12,
+      at: '2026-10-06T16:30:00.000Z',
+    })
+    expect(shifted.agents[ALPHA_ID]?.lastSeenTotal).toBe(12)
+    expect(shifted.agents[ALPHA_ID]?.lastIngestedPosition).toBe(10)
+    expect(shifted.agents[ALPHA_ID]?.lastContentHash).toBe('abc')
+    const again = recordOkIngest(shifted, ALPHA_ID, {
       position: 15,
-      total: 40,
+      total: 16,
       at: '2026-10-06T17:00:00.000Z',
     })
     expect(again.agents[ALPHA_ID]?.lastIngestedPosition).toBe(15)
     expect(getAgentWatermark({ agents: {} }, ALPHA_ID).lastIngestedPosition).toBeNull()
+    expect(getAgentWatermark({ agents: {} }, ALPHA_ID).lastContentHash).toBeNull()
   })
 })
 
@@ -138,9 +145,9 @@ describe('spool-state / needs CLI', () => {
           '--total',
           '12',
         ]),
-      ).toBe(3)
-      expect(err.join('\n')).toMatch(/TOTAL_DECREASED/)
-      expect(JSON.parse(readFileSync(state, 'utf8')).agents[ALPHA_ID].lastSeenTotal).toBe(40)
+      ).toBe(0)
+      expect(JSON.parse(readFileSync(state, 'utf8')).agents[ALPHA_ID].lastSeenTotal).toBe(12)
+      expect(JSON.parse(readFileSync(state, 'utf8')).agents[ALPHA_ID].lastIngestedPosition).toBe(13)
       chunks.length = 0
       expect(cmdNeeds(['--input', pages, '--state', state, '--total', 'alpha=40'])).toBe(0)
       expect(chunks.join('').trim()).toBe('needs: alpha positions 16-39')
@@ -155,5 +162,6 @@ describe('spool-state / needs CLI', () => {
       console.error = error
     }
     expect(out.join('\n') + chunks.join('')).toBeDefined()
+    expect(err.join('')).toBe('')
   })
 })

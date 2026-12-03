@@ -147,21 +147,22 @@ const HELP = `Usage: grokbot-rivet-memory-capture <command> [opts]
       (short lowercase alnum, e.g. r2) writes grokbot-<slug>-v4-backfill-REV
       instead; omitted, the plain -v4-backfill tag is unchanged. --live
       writes grokbot-<slug>-v4-live instead and cannot be combined with
-      --revision. Re-ingesting overlapping pages into the live session
-      skips rows already stored by content hash (role + normalized
-      content, plus timestamp when present), including the same text
-      assigned a different page position. source_id
-      (readtranscript:<slug>:<position>:<sub>) is ordering metadata.
-      A bot whose pages conflict writes nothing; other bots still proceed.
+      --revision.       Re-ingesting overlapping pages into the live or backfill session
+      skips rows already stored by content digest (role + normalized
+      content), counting occurrences so the same text twice stays twice.
+      source_id (readtranscript:<slug>:<position>:<sub>) is ordering
+      metadata. Numbering drift that lands new content on an old
+      source_id appends; it is not skipped_changed. A stored long
+      field re-read with a ReadTranscript omit marker (prefix of
+      length O, N chars omitted) matches the stored full text when
+      stored length is O+N and the prefixes equal; that is overlap,
+      not a new insert. Truncated text with no stored full match is
+      still inserted and stamped read_truncated. A bot whose pages
+      conflict writes nothing; other bots still proceed.
       Page conflicts exit 3 on a dry-run and on --commit.
-      A stored source_id whose content digest differs is not rewritten
-      (skipped_changed) and also exits 3, unless that incoming hash
-      already exists in the session (skipped_duplicate_hash, not CHANGED).
-      Several stored digests for one source_id: a row matching any of
-      them is a quiet skip; only a row matching none is skipped_changed.
       Unknown slugs and malformed pages are counted and exit 2. When a
-      run has both that failure and page conflicts or skipped_changed,
-      exit 2 wins and both reasons are printed.
+      run has both that failure and page conflicts, exit 2 wins and both
+      reasons are printed.
       Before ingest, a page whose header range has more JSON lines than
       claimed, whose JSON does not parse, or (with --live) whose header
       total or agent id does not match the other pages for that slug,
@@ -184,12 +185,16 @@ const HELP = `Usage: grokbot-rivet-memory-capture <command> [opts]
 
   spool-state get [--agent-id UUID] [--state FILE]
       Print per-agent watermark JSON (lastIngestedPosition, lastIngestAt,
-      lastSeenTotal). Path is GROKBOT_SPOOL_STATE, else
-      GROKBOT_CAPTURE_DIR/spool-state.json (gitignored).
+      lastSeenTotal, lastContentHash, lastHashOccurrence). Position and
+      total are hints; resume identity is lastContentHash. Path is
+      GROKBOT_SPOOL_STATE, else GROKBOT_CAPTURE_DIR/spool-state.json
+      (gitignored).
 
-  spool-state record --agent-id UUID --position N --total N [--state FILE]
-      Advance the watermark after a successful ingest. Refuses (exit 3)
-      when --total is lower than lastSeenTotal.
+  spool-state record --agent-id UUID --position N --total N
+                    [--content-hash HEX] [--hash-occurrence N] [--state FILE]
+      Advance the watermark after a successful ingest. A lower --total
+      is numbering drift and is recorded (position hint resets). Optional
+      --content-hash / --hash-occurrence store the last kept identity.
 
   needs --input DIR [--agents-dir DIR] [--state FILE] [--total SLUG=N]
       Print needs: <slug> positions A-B for missing positions (one line
@@ -832,7 +837,7 @@ export async function cmdIngestPages(
     const conflicts = result.bots.some((b) => b.conflicts.length > 0)
     const changed = result.bots.some((b) => b.skippedChanged > 0)
     const failed = result.bots.some((b) => b.pagesFailed > 0 || b.unknownSlugs > 0)
-    // Parse/roster failure (exit 2) beats conflict and digest drift (exit 3).
+    // Parse/roster failure (exit 2) beats page conflicts (exit 3).
     // ingestPages already printed both reasons.
     if (failed) return 2
     if (conflicts || changed) return 3
@@ -850,7 +855,7 @@ export function cmdSpoolState(argv: string[]): number {
   if (!sub || sub === '-h' || sub === '--help' || sub === 'help') {
     console.log(
       'Usage: spool-state get [--agent-id UUID] [--state FILE]\n' +
-        '       spool-state record --agent-id UUID --position N --total N [--state FILE]',
+        '       spool-state record --agent-id UUID --position N --total N [--content-hash HEX] [--hash-occurrence N] [--state FILE]',
     )
     return sub ? 0 : 2
   }
@@ -894,6 +899,8 @@ function cmdSpoolStateRecord(argv: string[]): number {
       'agent-id': { type: 'string' },
       position: { type: 'string' },
       total: { type: 'string' },
+      'content-hash': { type: 'string' },
+      'hash-occurrence': { type: 'string' },
       state: { type: 'string' },
     },
   })
@@ -908,9 +915,16 @@ function cmdSpoolStateRecord(argv: string[]): number {
   }
   const position = Number(values.position)
   const total = Number(values.total)
+  const hashOccurrenceRaw = values['hash-occurrence']
+  const hashOccurrence = hashOccurrenceRaw === undefined ? undefined : Number(hashOccurrenceRaw)
   const path = values.state || resolveSpoolStatePath()
   try {
-    const next = recordOkIngest(readSpoolState(path), agentId, { position, total })
+    const next = recordOkIngest(readSpoolState(path), agentId, {
+      position,
+      total,
+      contentHash: values['content-hash'],
+      hashOccurrence,
+    })
     writeSpoolState(path, next)
     process.stdout.write(
       `${formatWatermarkJson(agentId, next.agents[agentId] ?? emptyWatermark())}\n`,
